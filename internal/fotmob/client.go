@@ -34,13 +34,105 @@ var SupportedLeagues = data.AllLeagueIDs()
 type Client struct {
 	httpClient    *http.Client
 	baseURL       string
+	pageBaseURL   string
 	rateLimiter   *ratelimit.Limiter
 	cache         *ResponseCache
 	emptyCache    *EmptyResultsCache // Persistent cache for empty league+date combinations
 	pageURLs      map[int]string     // Match ID -> page slug mapping for page-based fetching
 	pageURLsMu    sync.RWMutex
 	maxConcurrent chan struct{} // Semaphore to limit concurrent API requests
-	logger        *slog.Logger // Optional debug logger (no-op if nil)
+	logger        *slog.Logger  // Optional debug logger (no-op if nil)
+}
+
+type clientOptions struct {
+	httpClient        *http.Client
+	baseURL           string
+	pageBaseURL       string
+	rateLimit         time.Duration
+	disableEmptyCache bool
+}
+
+// ClientOption configures a fotmob.Client created with NewClientWithOptions.
+type ClientOption func(*clientOptions)
+
+// WithPageBaseURL overrides the base URL used for HTML page scraping (default https://www.fotmob.com).
+func WithPageBaseURL(url string) ClientOption {
+	return func(o *clientOptions) {
+		if url != "" {
+			o.pageBaseURL = strings.TrimRight(url, "/")
+		}
+	}
+}
+
+// WithHTTPClient overrides the HTTP client used by the FotMob client.
+func WithHTTPClient(c *http.Client) ClientOption {
+	return func(o *clientOptions) {
+		if c != nil {
+			o.httpClient = c
+		}
+	}
+}
+
+// WithRateLimit overrides the minimum interval between API requests.
+func WithRateLimit(d time.Duration) ClientOption {
+	return func(o *clientOptions) {
+		if d < 0 {
+			d = 0
+		}
+		o.rateLimit = d
+	}
+}
+
+// WithoutEmptyCache disables disk-backed empty results caching so no config directory is created or touched.
+func WithoutEmptyCache() ClientOption {
+	return func(o *clientOptions) {
+		o.disableEmptyCache = true
+	}
+}
+
+// NewClientWithOptions creates a new FotMob API client configured by opts.
+func NewClientWithOptions(opts ...ClientOption) *Client {
+	cfg := clientOptions{
+		baseURL:     baseURL,
+		pageBaseURL: defaultPageBaseURL,
+		rateLimit:   200 * time.Millisecond,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	if cfg.httpClient == nil {
+		cfg.httpClient = &http.Client{
+			Timeout: 15 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        30,
+				MaxIdleConnsPerHost: 30,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		}
+	}
+
+	var emptyCache *EmptyResultsCache
+	if !cfg.disableEmptyCache {
+		// Initialize empty results cache (logs error but doesn't fail)
+		ec, err := NewEmptyResultsCache()
+		if err == nil {
+			emptyCache = ec
+		}
+	}
+
+	return &Client{
+		httpClient:    cfg.httpClient,
+		baseURL:       cfg.baseURL,
+		pageBaseURL:   cfg.pageBaseURL,
+		rateLimiter:   ratelimit.New(cfg.rateLimit),
+		cache:         NewResponseCache(DefaultCacheConfig()),
+		emptyCache:    emptyCache,
+		pageURLs:      make(map[int]string, 50),
+		maxConcurrent: make(chan struct{}, 10),
+	}
 }
 
 // NewClient creates a new FotMob API client with default configuration.
@@ -48,29 +140,7 @@ type Client struct {
 // Uses default caching configuration for improved performance.
 // Initializes persistent empty results cache to skip known empty league+date combinations.
 func NewClient() *Client {
-	// Initialize empty results cache (logs error but doesn't fail)
-	emptyCache, err := NewEmptyResultsCache()
-	if err != nil {
-		// If we can't create the cache, create client without it
-		emptyCache = nil
-	}
-
-	return &Client{
-		httpClient: &http.Client{
-			Timeout: 15 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        30,
-				MaxIdleConnsPerHost: 30,
-				IdleConnTimeout:     90 * time.Second,
-			},
-		},
-		baseURL:       baseURL,
-		rateLimiter:   ratelimit.New(200 * time.Millisecond), // Minimal delay for concurrent requests
-		cache:         NewResponseCache(DefaultCacheConfig()),
-		emptyCache:    emptyCache,
-		pageURLs:      make(map[int]string, 50),
-		maxConcurrent: make(chan struct{}, 10),
-	}
+	return NewClientWithOptions()
 }
 
 // SetLogger sets the debug logger for the client.
@@ -196,7 +266,7 @@ func (c *Client) MatchesByDateWithTabs(ctx context.Context, date time.Time, tabs
 			c.rateLimiter.Wait()
 
 			// Fetch league page and extract data from __NEXT_DATA__
-			pageProps, err := fetchLeagueFromPage(ctx, c.httpClient, id)
+			pageProps, err := fetchLeagueFromPageWithBaseURL(ctx, c.httpClient, c.pageBaseURL, id)
 			if err != nil {
 				// Skip this league on error - best effort aggregation
 				return
@@ -314,7 +384,7 @@ func (c *Client) MatchesForLeagueAndDate(ctx context.Context, leagueID int, date
 	c.rateLimiter.Wait()
 
 	// Fetch league page and extract data from __NEXT_DATA__
-	pageProps, err := fetchLeagueFromPage(ctx, c.httpClient, leagueID)
+	pageProps, err := fetchLeagueFromPageWithBaseURL(ctx, c.httpClient, c.pageBaseURL, leagueID)
 	if err != nil {
 		return nil, fmt.Errorf("fetch league %d page: %w", leagueID, err)
 	}
@@ -420,7 +490,7 @@ func (c *Client) MatchDetails(ctx context.Context, matchID int) (*api.MatchDetai
 	pageSlug := c.getPageURL(matchID)
 	if pageSlug != "" {
 		c.debugLog("MatchDetails: fetching from page", "matchID", matchID, "pageSlug", pageSlug)
-		details, err := fetchMatchDetailsFromPage(ctx, c.httpClient, pageSlug)
+		details, err := fetchMatchDetailsFromPageWithBaseURL(ctx, c.httpClient, c.pageBaseURL, pageSlug)
 		if err == nil && details != nil {
 			c.cache.SetDetails(matchID, details)
 			c.debugLog("MatchDetails: page fetch success", "matchID", matchID, "events", len(details.Events))
@@ -552,12 +622,54 @@ func (c *Client) Leagues(ctx context.Context) ([]api.League, error) {
 	return []api.League{}, nil
 }
 
-// LeagueMatches retrieves matches for a specific league.
+// LeagueMatches retrieves all season matches for a specific league.
+// Preserves all statuses including cancelled and postponed matches.
 func (c *Client) LeagueMatches(ctx context.Context, leagueID int) ([]api.Match, error) {
-	// This would require a different endpoint structure
-	// For now, we'll return an empty slice
-	// In a real implementation, you'd use: /api/leagues?id={leagueID}
-	return []api.Match{}, nil
+	if err := c.rateLimiter.WaitContext(ctx); err != nil {
+		return nil, fmt.Errorf("rate limit wait for league %d: %w", leagueID, err)
+	}
+
+	pageProps, err := fetchLeagueFromPageWithBaseURL(ctx, c.httpClient, c.pageBaseURL, leagueID)
+	if err != nil {
+		return nil, fmt.Errorf("fetch league %d page: %w", leagueID, err)
+	}
+
+	var leagueResponse struct {
+		Details struct {
+			ID          int    `json:"id"`
+			Name        string `json:"name"`
+			Country     string `json:"country"`
+			CountryCode string `json:"countryCode,omitempty"`
+		} `json:"details"`
+		Fixtures struct {
+			AllMatches []fotmobMatch `json:"allMatches"`
+		} `json:"fixtures"`
+	}
+
+	if err := json.Unmarshal(pageProps, &leagueResponse); err != nil {
+		return nil, fmt.Errorf("decode league %d response: %w", leagueID, err)
+	}
+
+	matches := make([]api.Match, 0, len(leagueResponse.Fixtures.AllMatches))
+	for _, m := range leagueResponse.Fixtures.AllMatches {
+		if m.League.ID == 0 {
+			detailsID := leagueResponse.Details.ID
+			if detailsID == 0 {
+				detailsID = leagueID
+			}
+			m.League = league{
+				ID:          detailsID,
+				Name:        leagueResponse.Details.Name,
+				Country:     leagueResponse.Details.Country,
+				CountryCode: leagueResponse.Details.CountryCode,
+			}
+		}
+		apiMatch := m.toAPIMatch()
+		c.StorePageURL(apiMatch.ID, apiMatch.PageURL)
+		matches = append(matches, apiMatch)
+	}
+
+	return matches, nil
 }
 
 // parentLeagueByName maps league name patterns to their parent league IDs.
@@ -622,7 +734,7 @@ func (c *Client) fetchLeagueTable(ctx context.Context, leagueID int) ([]api.Leag
 	c.rateLimiter.Wait()
 
 	// Fetch league page and extract data from __NEXT_DATA__
-	pageProps, err := fetchLeagueFromPage(ctx, c.httpClient, leagueID)
+	pageProps, err := fetchLeagueFromPageWithBaseURL(ctx, c.httpClient, c.pageBaseURL, leagueID)
 	if err != nil {
 		return nil, fmt.Errorf("fetch league %d table page: %w", leagueID, err)
 	}

@@ -11,6 +11,8 @@ import (
 	"github.com/0xjuanma/golazo/internal/api"
 )
 
+const defaultPageBaseURL = "https://www.fotmob.com"
+
 // fetchMatchDetailsFromPage fetches match details by scraping the match page HTML
 // and extracting the __NEXT_DATA__ JSON embedded by Next.js server-side rendering.
 //
@@ -21,11 +23,22 @@ import (
 // (e.g., "/matches/wolverhampton-wanderers-vs-arsenal/2t3bl7").
 // The embedded __NEXT_DATA__ contains the same data structure as the old API.
 func fetchMatchDetailsFromPage(ctx context.Context, httpClient *http.Client, pageSlug string) (*api.MatchDetails, error) {
+	return fetchMatchDetailsFromPageWithBaseURL(ctx, httpClient, defaultPageBaseURL, pageSlug)
+}
+
+func fetchMatchDetailsFromPageWithBaseURL(ctx context.Context, httpClient *http.Client, pageBaseURL, pageSlug string) (*api.MatchDetails, error) {
 	if pageSlug == "" {
 		return nil, fmt.Errorf("empty page slug")
 	}
 
-	url := "https://www.fotmob.com" + pageSlug
+	if pageBaseURL == "" {
+		pageBaseURL = defaultPageBaseURL
+	}
+	base := strings.TrimRight(pageBaseURL, "/")
+	if !strings.HasPrefix(pageSlug, "/") {
+		pageSlug = "/" + pageSlug
+	}
+	url := base + pageSlug
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -71,7 +84,14 @@ func fetchMatchDetailsFromPage(ctx context.Context, httpClient *http.Client, pag
 // removed (returns 404). The league page at /leagues/{id} contains the same data
 // in its __NEXT_DATA__ script tag, including all season matches in fixtures.allMatches.
 func fetchLeagueFromPage(ctx context.Context, httpClient *http.Client, leagueID int) (json.RawMessage, error) {
-	url := fmt.Sprintf("https://www.fotmob.com/leagues/%d", leagueID)
+	return fetchLeagueFromPageWithBaseURL(ctx, httpClient, defaultPageBaseURL, leagueID)
+}
+
+func fetchLeagueFromPageWithBaseURL(ctx context.Context, httpClient *http.Client, pageBaseURL string, leagueID int) (json.RawMessage, error) {
+	if pageBaseURL == "" {
+		pageBaseURL = defaultPageBaseURL
+	}
+	url := fmt.Sprintf("%s/leagues/%d", strings.TrimRight(pageBaseURL, "/"), leagueID)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {

@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -38,4 +39,31 @@ func (l *Limiter) Wait() {
 		time.Sleep(l.minInterval - elapsed)
 	}
 	l.lastRequestTime = time.Now()
+}
+
+// WaitContext blocks until the minimum interval has elapsed or ctx is cancelled.
+func (l *Limiter) WaitContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	elapsed := time.Since(l.lastRequestTime)
+	if elapsed < l.minInterval {
+		timer := time.NewTimer(l.minInterval - elapsed)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	l.lastRequestTime = time.Now()
+	return nil
 }

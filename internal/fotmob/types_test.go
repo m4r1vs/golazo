@@ -158,6 +158,21 @@ func TestToAPIMatch_StatusVariants(t *testing.T) {
 			api.MatchStatusCancelled,
 		},
 		{
+			"cancelled with non-postponed reason",
+			status{Cancelled: boolPtr(true), Reason: &statusReason{Short: "AB", ShortKey: "abandoned", Long: "Abandoned", LongKey: "abandoned"}},
+			api.MatchStatusCancelled,
+		},
+		{
+			"postponed with cancelled true and reason shortKey",
+			status{Cancelled: boolPtr(true), Reason: &statusReason{Short: "PP", ShortKey: "postponed", Long: "Postponed", LongKey: "postponed"}},
+			api.MatchStatusPostponed,
+		},
+		{
+			"postponed with reason longKey only",
+			status{Reason: &statusReason{LongKey: "match_postponed"}},
+			api.MatchStatusPostponed,
+		},
+		{
 			"not started with nil booleans",
 			status{},
 			api.MatchStatusNotStarted,
@@ -269,10 +284,10 @@ func TestToAPITableEntry(t *testing.T) {
 
 func TestGetParentLeagueID(t *testing.T) {
 	tests := []struct {
-		name     string
-		league   string
-		id       int
-		wantID   int
+		name   string
+		league string
+		id     int
+		wantID int
 	}{
 		{"Champions League match", "Champions League Grp. A", 999, 42},
 		{"Europa League match", "Europa League Knockout", 888, 73},

@@ -37,13 +37,21 @@ type league struct {
 }
 
 type status struct {
-	UTCTime   string    `json:"utcTime"`   // Can be null/empty
-	Started   *bool     `json:"started"`   // Can be null
-	Finished  *bool     `json:"finished"`  // Can be null
-	Cancelled *bool     `json:"cancelled"` // Can be null
-	LiveTime  *liveTime `json:"liveTime,omitempty"`
-	Score     *score    `json:"score,omitempty"`
-	ScoreStr  string    `json:"scoreStr,omitempty"` // Score as string (e.g., "4 - 2"), used when Score object is absent
+	UTCTime   string        `json:"utcTime"`   // Can be null/empty
+	Started   *bool         `json:"started"`   // Can be null
+	Finished  *bool         `json:"finished"`  // Can be null
+	Cancelled *bool         `json:"cancelled"` // Can be null
+	Reason    *statusReason `json:"reason,omitempty"`
+	LiveTime  *liveTime     `json:"liveTime,omitempty"`
+	Score     *score        `json:"score,omitempty"`
+	ScoreStr  string        `json:"scoreStr,omitempty"` // Score as string (e.g., "4 - 2"), used when Score object is absent
+}
+
+type statusReason struct {
+	Short    string `json:"short"`
+	ShortKey string `json:"shortKey"`
+	Long     string `json:"long"`
+	LongKey  string `json:"longKey"`
 }
 
 type liveTime struct {
@@ -106,7 +114,11 @@ func (m fotmobMatch) toAPIMatch() api.Match {
 
 	// Determine status - handle null boolean values
 	if m.Status.Cancelled != nil && *m.Status.Cancelled {
-		match.Status = api.MatchStatusCancelled
+		if isPostponedReason(m.Status.Reason) {
+			match.Status = api.MatchStatusPostponed
+		} else {
+			match.Status = api.MatchStatusCancelled
+		}
 	} else if m.Status.Finished != nil && *m.Status.Finished {
 		match.Status = api.MatchStatusFinished
 	} else if m.Status.Started != nil && *m.Status.Started {
@@ -114,6 +126,8 @@ func (m fotmobMatch) toAPIMatch() api.Match {
 		if m.Status.LiveTime != nil {
 			match.LiveTime = &m.Status.LiveTime.Short
 		}
+	} else if isPostponedReason(m.Status.Reason) {
+		match.Status = api.MatchStatusPostponed
 	} else {
 		match.Status = api.MatchStatusNotStarted
 	}
@@ -778,4 +792,14 @@ func parseScoreStr(s string) (home, away int, ok bool) {
 		return 0, 0, false
 	}
 	return h, a, true
+}
+
+func isPostponedReason(r *statusReason) bool {
+	if r == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(r.ShortKey), "postponed") ||
+		strings.Contains(strings.ToLower(r.LongKey), "postponed") ||
+		strings.Contains(strings.ToLower(r.Long), "postponed") ||
+		strings.EqualFold(strings.TrimSpace(r.Short), "PP")
 }

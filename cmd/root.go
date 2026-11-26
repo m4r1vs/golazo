@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -161,12 +162,35 @@ func isListedInBrew() bool {
 	return cmd.Run() == nil
 }
 
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *exitError) Unwrap() error {
+	return e.err
+}
+
 // Execute runs the root command.
-// Errors are written to stderr and the program exits with code 1 on failure.
+// Errors are written to stderr and the program exits with the error's exit code (default 1).
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
+		code := 1
+		var ee *exitError
+		if errors.As(err, &ee) && ee.code != 0 {
+			code = ee.code
+		}
+		if msg := strings.TrimSpace(err.Error()); msg != "" {
+			fmt.Fprintf(os.Stderr, "%s\n", msg)
+		}
+		os.Exit(code)
 	}
 }
 
@@ -175,4 +199,6 @@ func init() {
 	rootCmd.Flags().BoolVar(&debugFlag, "debug", false, "Enable debug logging to ~/.golazo/golazo_debug.log")
 	rootCmd.Flags().BoolVarP(&updateFlag, "update", "u", false, "Update golazo to the latest version")
 	rootCmd.Flags().BoolVarP(&versionFlag, "version", "v", false, "Display version information")
+
+	rootCmd.AddCommand(newMatchdayCmd())
 }

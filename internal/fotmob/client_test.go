@@ -3,8 +3,11 @@ package fotmob
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -289,5 +292,230 @@ func TestResponseCache_Matches(t *testing.T) {
 	}
 	if len(got) != 2 {
 		t.Errorf("cached matches len = %d, want 2", len(got))
+	}
+}
+
+func buildLeaguePageHTML(t *testing.T, leagueID int, name, country, code string, matches []fotmobMatch) string {
+	t.Helper()
+	payload := map[string]any{
+		"props": map[string]any{
+			"pageProps": map[string]any{
+				"details": map[string]any{
+					"id":          leagueID,
+					"name":        name,
+					"country":     country,
+					"countryCode": code,
+				},
+				"fixtures": map[string]any{
+					"allMatches": matches,
+				},
+			},
+		},
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal league payload: %v", err)
+	}
+	return fmt.Sprintf(`<!doctype html><html><head><script id="__NEXT_DATA__" type="application/json">%s</script></head><body></body></html>`, string(b))
+}
+
+func TestLeagueMatches_ValidHTMLAndStatuses(t *testing.T) {
+	started := true
+	finished := true
+	cancelled := true
+	notStarted := false
+
+	fixtures := []fotmobMatch{
+		{
+			ID:      "5881742",
+			Round:   "13",
+			Home:    team{ID: "8480", Name: "Dynamo Dresden", ShortName: "Dresden"},
+			Away:    team{ID: "8152", Name: "St. Pauli", ShortName: "St. Pauli"},
+			Status:  status{UTCTime: "2026-11-28T12:00:00Z", Started: &notStarted, Finished: &notStarted, Cancelled: &notStarted},
+			PageURL: "/matches/st-pauli-vs-dynamo-dresden/2acuyk#5881742",
+		},
+		{
+			ID:      "5881743",
+			Round:   "13",
+			Home:    team{ID: "9904", Name: "Hannover 96", ShortName: "Hannover"},
+			Away:    team{ID: "10189", Name: "Schalke 04", ShortName: "Schalke"},
+			Status:  status{UTCTime: "2026-11-28T17:30:00Z", Started: &started, Finished: &notStarted, LiveTime: &liveTime{Short: "63'"}, ScoreStr: "2 - 1"},
+			PageURL: "/matches/hannover-vs-schalke/abc123#5881743",
+		},
+		{
+			ID:      "5881744",
+			Round:   "12",
+			Home:    team{ID: "9790", Name: "Hamburger SV", ShortName: "HSV"},
+			Away:    team{ID: "8194", Name: "Fortuna Düsseldorf", ShortName: "Düsseldorf"},
+			Status:  status{UTCTime: "2026-11-27T17:30:00Z", Started: &started, Finished: &finished, ScoreStr: "1 - 1"},
+			PageURL: "/matches/hsv-vs-fortuna/def456#5881744",
+		},
+		{
+			ID:      "5881745",
+			Round:   "13",
+			Home:    team{ID: "8177", Name: "Hertha BSC", ShortName: "Hertha"},
+			Away:    team{ID: "8295", Name: "Karlsruher SC", ShortName: "Karlsruhe"},
+			Status:  status{UTCTime: "2026-11-29T12:30:00Z", Cancelled: &cancelled, Reason: &statusReason{Short: "PP", ShortKey: "postponed", Long: "Postponed", LongKey: "postponed"}},
+			PageURL: "/matches/hertha-vs-ksc/ghi789#5881745",
+		},
+		{
+			ID:      "5881746",
+			Round:   "13",
+			Home:    team{ID: "8180", Name: "1. FC Nürnberg", ShortName: "Nürnberg"},
+			Away:    team{ID: "8181", Name: "Greuther Fürth", ShortName: "Fürth"},
+			Status:  status{UTCTime: "2026-11-29T12:30:00Z", Cancelled: &cancelled},
+			PageURL: "/matches/fcn-vs-fuerth/jkl012#5881746",
+		},
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/leagues/146" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(buildLeaguePageHTML(t, 146, "2. Bundesliga", "Germany", "GER", fixtures)))
+	}))
+	defer srv.Close()
+
+	client := NewClientWithOptions(
+		WithPageBaseURL(srv.URL),
+		WithHTTPClient(srv.Client()),
+		WithRateLimit(0),
+		WithoutEmptyCache(),
+	)
+
+	got, err := client.LeagueMatches(context.Background(), 146)
+	if err != nil {
+		t.Fatalf("LeagueMatches error: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("HTTP calls = %d, want 1", calls.Load())
+	}
+	if len(got) != 5 {
+		t.Fatalf("len(matches) = %d, want 5 (including postponed and cancelled)", len(got))
+	}
+
+	// Verify League backfill from details
+	for i, m := range got {
+		if m.League.ID != 146 || m.League.Name != "2. Bundesliga" || m.League.Country != "Germany" || m.League.CountryCode != "GER" {
+			t.Errorf("match[%d].League = %+v, want 2. Bundesliga (146, Germany, GER)", i, m.League)
+		}
+	}
+
+	// Verify PageURL fragment stripping and StorePageURL
+	if got[0].PageURL != "/matches/st-pauli-vs-dynamo-dresden/2acuyk" {
+		t.Errorf("got[0].PageURL = %q, want stripped slug", got[0].PageURL)
+	}
+	if stored := client.getPageURL(5881742); stored != "/matches/st-pauli-vs-dynamo-dresden/2acuyk" {
+		t.Errorf("stored pageURL = %q, want stripped slug", stored)
+	}
+
+	// Verify all 5 statuses & scoreStr parsing
+	wantStatuses := []api.MatchStatus{
+		api.MatchStatusNotStarted,
+		api.MatchStatusLive,
+		api.MatchStatusFinished,
+		api.MatchStatusPostponed,
+		api.MatchStatusCancelled,
+	}
+	for i, want := range wantStatuses {
+		if got[i].Status != want {
+			t.Errorf("got[%d].Status = %q, want %q", i, got[i].Status, want)
+		}
+	}
+	if got[1].LiveTime == nil || *got[1].LiveTime != "63'" {
+		t.Errorf("live match LiveTime = %v, want 63'", got[1].LiveTime)
+	}
+	if got[2].HomeScore == nil || *got[2].HomeScore != 1 || got[2].AwayScore == nil || *got[2].AwayScore != 1 {
+		t.Errorf("finished score = (%v, %v), want (1, 1)", got[2].HomeScore, got[2].AwayScore)
+	}
+}
+
+func TestLeagueMatches_Errors(t *testing.T) {
+	t.Run("http 500", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		c := NewClientWithOptions(WithPageBaseURL(srv.URL), WithRateLimit(0), WithoutEmptyCache())
+		if _, err := c.LeagueMatches(context.Background(), 54); err == nil {
+			t.Fatal("expected error on 500 status")
+		}
+	})
+
+	t.Run("missing NEXT_DATA", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("<html><body>plain html</body></html>"))
+		}))
+		defer srv.Close()
+
+		c := NewClientWithOptions(WithPageBaseURL(srv.URL), WithRateLimit(0), WithoutEmptyCache())
+		if _, err := c.LeagueMatches(context.Background(), 54); err == nil {
+			t.Fatal("expected error when __NEXT_DATA__ is missing")
+		}
+	})
+
+	t.Run("malformed pageProps json", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`<html><script id="__NEXT_DATA__">{"props":{"pageProps":{"fixtures":"not-an-object"}}}</script></html>`))
+		}))
+		defer srv.Close()
+
+		c := NewClientWithOptions(WithPageBaseURL(srv.URL), WithRateLimit(0), WithoutEmptyCache())
+		if _, err := c.LeagueMatches(context.Background(), 54); err == nil {
+			t.Fatal("expected error on malformed pageProps JSON")
+		}
+	})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(buildLeaguePageHTML(t, 54, "Bundesliga", "Germany", "GER", nil)))
+		}))
+		defer srv.Close()
+
+		c := NewClientWithOptions(WithPageBaseURL(srv.URL), WithRateLimit(time.Second), WithoutEmptyCache())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := c.LeagueMatches(ctx, 54); err == nil {
+			t.Fatal("expected error for cancelled context")
+		}
+	})
+}
+
+func TestNewClientWithOptions_WithoutEmptyCacheNoConfigDir(t *testing.T) {
+	tmpHome := t.TempDir()
+	xdgConfig := filepath.Join(tmpHome, ".config")
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("XDG_CONFIG_HOME", xdgConfig)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(buildLeaguePageHTML(t, 54, "Bundesliga", "Germany", "GER", nil)))
+	}))
+	defer srv.Close()
+
+	client := NewClientWithOptions(
+		WithPageBaseURL(srv.URL),
+		WithRateLimit(0),
+		WithoutEmptyCache(),
+	)
+
+	if _, err := client.LeagueMatches(context.Background(), 54); err != nil {
+		t.Fatalf("LeagueMatches error: %v", err)
+	}
+	if err := client.SaveEmptyCache(); err != nil {
+		t.Fatalf("SaveEmptyCache error: %v", err)
+	}
+
+	for _, p := range []string{
+		filepath.Join(tmpHome, ".golazo"),
+		filepath.Join(xdgConfig, "golazo"),
+	} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("expected %s not to exist when WithoutEmptyCache is used", p)
+		}
 	}
 }
