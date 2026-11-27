@@ -19,9 +19,9 @@ import (
 )
 
 const (
-	maxMatchdayDays     = 31
-	matchdayFetchTimout = 20 * time.Second
-	fotmobWebBaseURL    = "https://www.fotmob.com"
+	maxMatchdayDays      = 31
+	matchdayFetchTimeout = 20 * time.Second
+	fotmobWebBaseURL     = "https://www.fotmob.com"
 )
 
 var defaultMatchdayLeagues = []string{"54", "146", "209"}
@@ -95,7 +95,7 @@ func newMatchdayCmdWithDeps(deps matchdayDeps) *cobra.Command {
 	})
 
 	cmd.Flags().StringVar(&opts.team, "team", "", "Filter matches by team name or ID (e.g. \"St. Pauli\", \"8152\")")
-	cmd.Flags().StringSliceVarP(&opts.leagues, "league", "l", append([]string(nil), defaultMatchdayLeagues...), "League ID(s) or name(s), repeatable or comma-separated (default: 54,146,209)")
+	cmd.Flags().StringSliceVarP(&opts.leagues, "league", "l", append([]string(nil), defaultMatchdayLeagues...), "League ID(s) or name(s), repeatable or comma-separated")
 	cmd.Flags().StringVarP(&opts.date, "date", "d", "today", "Start date in local time: today, tomorrow, yesterday, or YYYY-MM-DD")
 	cmd.Flags().IntVarP(&opts.days, "days", "n", 1, "Number of consecutive local calendar days to include (1..31)")
 	cmd.Flags().BoolVar(&opts.jsonOut, "json", false, "Output structured JSON")
@@ -168,7 +168,7 @@ func runMatchday(cmd *cobra.Command, opts *matchdayOptions, deps matchdayDeps) e
 		}
 		fetcher := newFetcher()
 
-		fetchCtx, cancel := context.WithTimeout(cmd.Context(), matchdayFetchTimout)
+		fetchCtx, cancel := context.WithTimeout(cmd.Context(), matchdayFetchTimeout)
 		defer cancel()
 
 		type leagueFetchResult struct {
