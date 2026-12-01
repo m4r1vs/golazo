@@ -34,8 +34,10 @@ type MatchFetcher interface {
 type matchdayOptions struct {
 	team     string
 	leagues  []string
+	statuses []string
 	date     string
 	days     int
+	timeout  time.Duration
 	jsonOut  bool
 	plainOut bool
 	mock     bool
@@ -96,8 +98,10 @@ func newMatchdayCmdWithDeps(deps matchdayDeps) *cobra.Command {
 
 	cmd.Flags().StringVar(&opts.team, "team", "", "Filter matches by team name or ID (e.g. \"St. Pauli\", \"8152\")")
 	cmd.Flags().StringSliceVarP(&opts.leagues, "league", "l", append([]string(nil), defaultMatchdayLeagues...), "League ID(s) or name(s), repeatable or comma-separated")
+	cmd.Flags().StringSliceVar(&opts.statuses, "status", nil, "Filter matches by status (not_started, live, finished, postponed, cancelled)")
 	cmd.Flags().StringVarP(&opts.date, "date", "d", "today", "Start date in local time: today, tomorrow, yesterday, or YYYY-MM-DD")
 	cmd.Flags().IntVarP(&opts.days, "days", "n", 1, "Number of consecutive local calendar days to include (1..31)")
+	cmd.Flags().DurationVar(&opts.timeout, "timeout", matchdayFetchTimeout, "HTTP fetch timeout (1s..60s)")
 	cmd.Flags().BoolVar(&opts.jsonOut, "json", false, "Output structured JSON")
 	cmd.Flags().BoolVar(&opts.plainOut, "plain", false, "Output plain text (default)")
 	cmd.Flags().BoolVar(&opts.mock, "mock", false, "Use deterministic in-memory mock fixtures without network or disk access")
@@ -112,8 +116,15 @@ func runMatchday(cmd *cobra.Command, opts *matchdayOptions, deps matchdayDeps) e
 	if opts.days < 1 || opts.days > maxMatchdayDays {
 		return &exitError{code: 2, err: fmt.Errorf("--days must be between 1 and %d (got %d)", maxMatchdayDays, opts.days)}
 	}
+	if opts.timeout < time.Second || opts.timeout > 60*time.Second {
+		return &exitError{code: 2, err: fmt.Errorf("--timeout must be between 1s and 60s (got %s)", opts.timeout)}
+	}
 	if cmd.Flags().Changed("league") && len(opts.leagues) == 0 {
 		return &exitError{code: 2, err: fmt.Errorf("--league cannot be empty")}
+	}
+	resolvedStatuses, err := resolveStatuses(opts.statuses, cmd.Flags().Changed("status"))
+	if err != nil {
+		return &exitError{code: 2, err: err}
 	}
 
 	resolvedLeagues, err := resolveLeagues(opts.leagues)
@@ -168,7 +179,7 @@ func runMatchday(cmd *cobra.Command, opts *matchdayOptions, deps matchdayDeps) e
 		}
 		fetcher := newFetcher()
 
-		fetchCtx, cancel := context.WithTimeout(cmd.Context(), matchdayFetchTimeout)
+		fetchCtx, cancel := context.WithTimeout(cmd.Context(), opts.timeout)
 		defer cancel()
 
 		type leagueFetchResult struct {
@@ -219,16 +230,40 @@ func runMatchday(cmd *cobra.Command, opts *matchdayOptions, deps matchdayDeps) e
 		}
 	}
 
-	filtered := filterAndSortMatches(rawMatches, startDay, endDay, loc, opts.team)
+	filtered := filterAndSortMatches(rawMatches, startDay, endDay, loc, opts.team, resolvedStatuses)
 
 	for _, w := range warnings {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", w)
 	}
 
 	if opts.jsonOut {
-		return writeMatchdayJSON(cmd.OutOrStdout(), opts, startDay, loc, resolvedLeagues, filtered, warnings)
+		return writeMatchdayJSON(cmd.OutOrStdout(), opts, startDay, loc, resolvedLeagues, resolvedStatuses, filtered, warnings)
 	}
 	return writeMatchdayPlain(cmd.OutOrStdout(), opts, startDay, loc, resolvedLeagues, filtered)
+}
+
+func resolveStatuses(raw []string, changed bool) ([]api.MatchStatus, error) {
+	if !changed {
+		return nil, nil
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("--status cannot be empty")
+	}
+	out := make([]api.MatchStatus, 0, len(raw))
+	seen := make(map[api.MatchStatus]bool, len(raw))
+	for _, tok := range raw {
+		norm := api.MatchStatus(strings.ToLower(strings.TrimSpace(tok)))
+		switch norm {
+		case api.MatchStatusNotStarted, api.MatchStatusLive, api.MatchStatusFinished, api.MatchStatusPostponed, api.MatchStatusCancelled:
+			if !seen[norm] {
+				seen[norm] = true
+				out = append(out, norm)
+			}
+		default:
+			return nil, fmt.Errorf("invalid --status %q (expected not_started, live, finished, postponed, or cancelled)", tok)
+		}
+	}
+	return out, nil
 }
 
 func parseMatchdayDate(raw string, now time.Time, loc *time.Location) (time.Time, error) {
@@ -528,12 +563,22 @@ func foldDiacritics(s string) string {
 	return b.String()
 }
 
-func filterAndSortMatches(matches []api.Match, startDay, endDay time.Time, loc *time.Location, teamQuery string) []api.Match {
+func filterAndSortMatches(matches []api.Match, startDay, endDay time.Time, loc *time.Location, teamQuery string, statuses []api.MatchStatus) []api.Match {
 	filtered := make([]api.Match, 0, len(matches))
 	seenIDs := make(map[int]bool, len(matches))
+	var statusSet map[api.MatchStatus]bool
+	if len(statuses) > 0 {
+		statusSet = make(map[api.MatchStatus]bool, len(statuses))
+		for _, st := range statuses {
+			statusSet[st] = true
+		}
+	}
 
 	for _, m := range matches {
 		if m.MatchTime == nil {
+			continue
+		}
+		if statusSet != nil && !statusSet[m.Status] {
 			continue
 		}
 		localTime := m.MatchTime.In(loc)
@@ -580,6 +625,7 @@ type matchdayQueryJSON struct {
 	Timezone  string                  `json:"timezone"`
 	Leagues   []matchdayLeagueRefJSON `json:"leagues"`
 	Team      string                  `json:"team"`
+	Statuses  []api.MatchStatus       `json:"statuses,omitempty"`
 	Mock      bool                    `json:"mock"`
 }
 
@@ -634,6 +680,7 @@ func writeMatchdayJSON(
 	startDay time.Time,
 	loc *time.Location,
 	leagues []data.LeagueInfo,
+	statuses []api.MatchStatus,
 	matches []api.Match,
 	warnings []string,
 ) error {
@@ -717,6 +764,7 @@ func writeMatchdayJSON(
 			Timezone:  tzName,
 			Leagues:   leagueRefs,
 			Team:      strings.TrimSpace(opts.team),
+			Statuses:  statuses,
 			Mock:      opts.mock,
 		},
 		Summary:  summary,

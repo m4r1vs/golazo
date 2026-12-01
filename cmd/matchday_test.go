@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/0xjuanma/golazo/internal/api"
+	"github.com/0xjuanma/golazo/internal/data"
 	"github.com/0xjuanma/golazo/internal/fotmob"
 )
 
@@ -615,6 +616,93 @@ func TestMatchday_MockAndZeroDiskMutation(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(filepath.Dir(p), "empty-results.json")); !os.IsNotExist(err) {
 				t.Errorf("empty-results.json should not be created in %s", filepath.Dir(p))
 			}
+		}
+	})
+}
+
+func TestMatchday_StatusAndTimeoutFlags(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatalf("load Europe/Berlin: %v", err)
+	}
+	fixedNow := time.Date(2026, 11, 28, 15, 0, 0, 0, berlin)
+	deps := matchdayDeps{
+		now:      func() time.Time { return fixedNow },
+		location: func() *time.Location { return berlin },
+		mockData: data.MockMatchdayMatches,
+	}
+
+	t.Run("invalid status and timeout return exit 2", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"--mock", "--status", "bogus"},
+			{"--mock", "--status="},
+			{"--mock", "--timeout", "500ms"},
+			{"--mock", "--timeout", "61s"},
+		} {
+			_, _, runErr := execMatchdayForTest(deps, args...)
+			assertExitCode(t, runErr, 2)
+		}
+	})
+
+	t.Run("status live filters matches in json", func(t *testing.T) {
+		out, _, runErr := execMatchdayForTest(deps, "--mock", "--status", "live", "--json")
+		assertExitCode(t, runErr, 0)
+		var parsed matchdayJSONOutput
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if len(parsed.Matches) == 0 {
+			t.Fatal("expected at least one live mock match")
+		}
+		for _, m := range parsed.Matches {
+			if m.Status != api.MatchStatusLive {
+				t.Errorf("expected live match, got %q", m.Status)
+			}
+		}
+		if len(parsed.Query.Statuses) != 1 || parsed.Query.Statuses[0] != api.MatchStatusLive {
+			t.Errorf("query.statuses = %v, want [live]", parsed.Query.Statuses)
+		}
+	})
+
+	t.Run("bidi live_time sanitized via fotmob fetcher", func(t *testing.T) {
+		started := true
+		notFinished := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			html := buildTestLeagueHTML(t, 146, "2. Bundesliga", "Germany", "GER", []fixtureMatchSpec{
+				{
+					id:        "777",
+					round:     "14",
+					homeID:    "8152",
+					homeName:  "St. Pauli",
+					homeShort: "St. Pauli",
+					awayID:    "8480",
+					awayName:  "Dynamo Dresden",
+					awayShort: "Dresden",
+					utcTime:   "2026-11-28T13:30:00Z",
+					started:   &started,
+					finished:  &notFinished,
+					liveTime:  "14\u200e’\u200e",
+					scoreStr:  "1 - 0",
+				},
+			})
+			_, _ = w.Write([]byte(html))
+		}))
+		defer srv.Close()
+
+		liveDeps := deps
+		liveDeps.newFetcher = func() MatchFetcher {
+			return fotmob.NewClientWithOptions(
+				fotmob.WithPageBaseURL(srv.URL),
+				fotmob.WithHTTPClient(srv.Client()),
+				fotmob.WithRateLimit(0),
+				fotmob.WithoutEmptyCache(),
+			)
+		}
+
+		out, _, runErr := execMatchdayForTest(liveDeps, "--league", "146", "--status", "live", "--timeout", "5s", "--plain")
+		assertExitCode(t, runErr, 0)
+		if !strings.Contains(out, "(LIVE 14')") || strings.Contains(out, "\u200e") {
+			t.Errorf("expected sanitized (LIVE 14'), got: %q", out)
 		}
 	})
 }

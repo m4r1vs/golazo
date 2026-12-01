@@ -201,4 +201,5 @@ func init() {
 	rootCmd.Flags().BoolVarP(&versionFlag, "version", "v", false, "Display version information")
 
 	rootCmd.AddCommand(newMatchdayCmd())
+	rootCmd.AddCommand(newTableCmd())
 }

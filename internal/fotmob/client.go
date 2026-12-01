@@ -731,7 +731,9 @@ func (c *Client) LeagueTableWithParent(ctx context.Context, leagueID int, league
 // fetchLeagueTable fetches the league table for a specific league ID.
 func (c *Client) fetchLeagueTable(ctx context.Context, leagueID int) ([]api.LeagueTableEntry, error) {
 	// Apply rate limiting
-	c.rateLimiter.Wait()
+	if err := c.rateLimiter.WaitContext(ctx); err != nil {
+		return nil, fmt.Errorf("rate limit wait for league %d table: %w", leagueID, err)
+	}
 
 	// Fetch league page and extract data from __NEXT_DATA__
 	pageProps, err := fetchLeagueFromPageWithBaseURL(ctx, c.httpClient, c.pageBaseURL, leagueID)

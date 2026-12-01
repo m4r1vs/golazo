@@ -303,3 +303,41 @@ func TestGetParentLeagueID(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeLiveTime(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"14\u200e’\u200e", "14'"},
+		{"45+2\u200f’", "45+2'"},
+		{"\u202a72'\u202c", "72'"},
+		{"  HT  ", "HT"},
+		{"\u200e\u200f", ""},
+	}
+	for _, tt := range tests {
+		if got := sanitizeLiveTime(tt.in); got != tt.want {
+			t.Errorf("sanitizeLiveTime(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+
+	m := fotmobMatch{
+		Status: status{
+			Started:  boolPtr(true),
+			Finished: boolPtr(false),
+			LiveTime: &liveTime{Short: "14\u200e’\u200e"},
+		},
+	}
+	got := m.toAPIMatch()
+	if got.LiveTime == nil || *got.LiveTime != "14'" {
+		t.Errorf("toAPIMatch().LiveTime = %v, want 14'", got.LiveTime)
+	}
+
+	var md fotmobMatchDetails
+	md.Header.Status.Started = boolPtr(true)
+	md.Header.Status.LiveTime = &liveTime{Short: "90+3\u200e’\u200e"}
+	gotDetails := md.toAPIMatchDetails()
+	if gotDetails.LiveTime == nil || *gotDetails.LiveTime != "90+3'" {
+		t.Errorf("toAPIMatchDetails().LiveTime = %v, want 90+3'", gotDetails.LiveTime)
+	}
+}

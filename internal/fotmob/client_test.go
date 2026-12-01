@@ -519,3 +519,130 @@ func TestNewClientWithOptions_WithoutEmptyCacheNoConfigDir(t *testing.T) {
 		}
 	}
 }
+
+func TestLeagueTable_ValidHTMLAndContextCancel(t *testing.T) {
+	buildTableHTML := func(tablePayload any) string {
+		payload := map[string]any{
+			"props": map[string]any{
+				"pageProps": map[string]any{
+					"table": tablePayload,
+				},
+			},
+		}
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal table payload: %v", err)
+		}
+		return fmt.Sprintf(`<!doctype html><html><head><script id="__NEXT_DATA__" type="application/json">%s</script></head><body></body></html>`, string(b))
+	}
+
+	t.Run("regular league table", func(t *testing.T) {
+		rows := []map[string]any{
+			{
+				"id":          8152,
+				"name":        "St. Pauli",
+				"shortName":   "St. Pauli",
+				"idx":         11,
+				"played":      13,
+				"wins":        3,
+				"draws":       6,
+				"losses":      4,
+				"scoresStr":   "16-18",
+				"goalConDiff": -2,
+				"pts":         15,
+			},
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(buildTableHTML([]map[string]any{
+				{
+					"data": map[string]any{
+						"table": map[string]any{
+							"all": rows,
+						},
+					},
+				},
+			})))
+		}))
+		defer srv.Close()
+
+		c := NewClientWithOptions(WithPageBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRateLimit(0), WithoutEmptyCache())
+		entries, err := c.LeagueTable(context.Background(), 146, "2. Bundesliga")
+		if err != nil {
+			t.Fatalf("LeagueTable error: %v", err)
+		}
+		if len(entries) != 1 || entries[0].Team.ID != 8152 || entries[0].Position != 11 || entries[0].Points != 15 {
+			t.Fatalf("unexpected entries: %+v", entries)
+		}
+	})
+
+	t.Run("multi-table format", func(t *testing.T) {
+		rows := []map[string]any{
+			{
+				"id":          9823,
+				"name":        "Bayern München",
+				"shortName":   "Bayern",
+				"idx":         1,
+				"played":      12,
+				"wins":        10,
+				"draws":       2,
+				"losses":      0,
+				"scoresStr":   "35-10",
+				"goalConDiff": 25,
+				"pts":         32,
+			},
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(buildTableHTML([]map[string]any{
+				{
+					"data": map[string]any{
+						"tables": []map[string]any{
+							{
+								"leagueName": "Group A",
+								"table":      map[string]any{"all": rows},
+							},
+						},
+					},
+				},
+			})))
+		}))
+		defer srv.Close()
+
+		c := NewClientWithOptions(WithPageBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRateLimit(0), WithoutEmptyCache())
+		entries, err := c.LeagueTable(context.Background(), 42, "UEFA Champions League")
+		if err != nil {
+			t.Fatalf("LeagueTable multi-table error: %v", err)
+		}
+		if len(entries) != 1 || entries[0].Team.ID != 9823 {
+			t.Fatalf("unexpected multi-table entries: %+v", entries)
+		}
+	})
+
+	t.Run("missing table data", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(buildTableHTML([]map[string]any{})))
+		}))
+		defer srv.Close()
+
+		c := NewClientWithOptions(WithPageBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRateLimit(0), WithoutEmptyCache())
+		if _, err := c.LeagueTable(context.Background(), 209, "DFB Pokal"); err == nil {
+			t.Fatal("expected error when table data is missing")
+		}
+	})
+
+	t.Run("cancelled context during rate limit", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(buildTableHTML([]map[string]any{})))
+		}))
+		defer srv.Close()
+
+		c := NewClientWithOptions(WithPageBaseURL(srv.URL), WithRateLimit(time.Second), WithoutEmptyCache())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := c.LeagueTable(ctx, 54, "Bundesliga"); err == nil {
+			t.Fatal("expected error for cancelled context")
+		}
+	})
+}

@@ -124,7 +124,9 @@ func (m fotmobMatch) toAPIMatch() api.Match {
 	} else if m.Status.Started != nil && *m.Status.Started {
 		match.Status = api.MatchStatusLive
 		if m.Status.LiveTime != nil {
-			match.LiveTime = &m.Status.LiveTime.Short
+			if cleaned := sanitizeLiveTime(m.Status.LiveTime.Short); cleaned != "" {
+				match.LiveTime = &cleaned
+			}
 		}
 	} else if isPostponedReason(m.Status.Reason) {
 		match.Status = api.MatchStatusPostponed
@@ -314,7 +316,9 @@ func (m fotmobMatchDetails) toAPIMatchDetails() *api.MatchDetails {
 	} else if m.Header.Status.Started != nil && *m.Header.Status.Started {
 		status = api.MatchStatusLive
 		if m.Header.Status.LiveTime != nil {
-			liveTime = &m.Header.Status.LiveTime.Short
+			if cleaned := sanitizeLiveTime(m.Header.Status.LiveTime.Short); cleaned != "" {
+				liveTime = &cleaned
+			}
 		}
 	} else {
 		status = api.MatchStatusNotStarted
@@ -802,4 +806,18 @@ func isPostponedReason(r *statusReason) bool {
 		strings.Contains(strings.ToLower(r.LongKey), "postponed") ||
 		strings.Contains(strings.ToLower(r.Long), "postponed") ||
 		strings.EqualFold(strings.TrimSpace(r.Short), "PP")
+}
+
+func sanitizeLiveTime(s string) string {
+	s = strings.Map(func(r rune) rune {
+		switch r {
+		case '\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e':
+			return -1
+		case '’':
+			return '\''
+		default:
+			return r
+		}
+	}, s)
+	return strings.TrimSpace(s)
 }
